@@ -1,0 +1,351 @@
+name: HealthOS Enterprise CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  release:
+    types: [ published ]
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: healthos/enterprise-backend
+  K8S_NAMESPACE: healthos
+
+jobs:
+  security-audit:
+    name: Security & Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.1.7
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v3.0.0
+        with:
+          version: 9.15.4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4.0.3
+        with:
+          node-version: 20
+          cache: 'pnpm'
+          cache-dependency-path: enterprise-backend/pnpm-lock.yaml
+
+      - name: pnpm production audit
+        working-directory: enterprise-backend
+        run: pnpm audit --prod --audit-level=high
+
+      - name: Run Secret Scan (TruffleHog)
+        uses: trufflesecurity/trufflehog@v3.88.2
+        with:
+          path: .
+          base: ${{ github.event.repository.default_branch }}
+          head: ${{ github.head_ref }}
+          extra_args: --only-verified
+
+      - name: Run Trivy Vulnerability Scanner
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3.26.11
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+  backend-unit:
+    name: 1. Backend Unit (Lint, Typecheck, Unit Tests, Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: enterprise-backend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.1.7
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v3.0.0
+        with:
+          version: 9.15.4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4.0.3
+        with:
+          node-version: 20
+          cache: 'pnpm'
+          cache-dependency-path: enterprise-backend/pnpm-lock.yaml
+
+      - name: 1. Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: 2. Generate Prisma Client
+        run: pnpm prisma generate
+
+      - name: 3. Lint code
+        run: pnpm lint
+
+      - name: 4. Typecheck
+        run: pnpm typecheck
+
+      - name: 5. Run Hermetic Unit Tests with Coverage (empty environment)
+        run: pnpm test:cov --maxWorkers=2
+        env:
+          NODE_ENV: test
+          JWT_SECRET: super_secure_ci_test_jwt_secret_value_32_chars
+          JWT_REFRESH_SECRET: super_secure_ci_test_jwt_refresh_secret_32_chars
+          ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          SKIP_DATABASE: 'true'
+
+      - name: 6. Build Backend
+        run: pnpm build
+
+  backend-integration:
+    name: 2. Backend Integration (RLS Isolation, Postgres 16, Non-Superuser Role)
+    runs-on: ubuntu-latest
+    needs: backend-unit
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgrespassword
+          POSTGRES_DB: healthos_enterprise_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d healthos_enterprise_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    defaults:
+      run:
+        working-directory: enterprise-backend
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.1.7
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v3.0.0
+        with:
+          version: 9.15.4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4.0.3
+        with:
+          node-version: 20
+          cache: 'pnpm'
+          cache-dependency-path: enterprise-backend/pnpm-lock.yaml
+
+      - name: 1. Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: 2. Generate Prisma Client
+        run: pnpm prisma generate
+
+      - name: 3. Initialize unprivileged non-superuser role (healthos_app)
+        run: |
+          PGPASSWORD=postgrespassword psql -h localhost -U postgres -d healthos_enterprise_test -f docker/postgres/init-app-role.sql
+
+      - name: 4. Deploy Prisma Migrations (as owner/migrator postgres role)
+        run: pnpm prisma migrate deploy
+        env:
+          DATABASE_URL: postgresql://postgres:postgrespassword@localhost:5432/healthos_enterprise_test?schema=public
+
+      - name: 5. Run Database RLS Isolation Tests (as unprivileged healthos_app role)
+        run: pnpm test:integration --passWithNoTests=false
+        env:
+          RUN_DB_TESTS: 'true'
+          DATABASE_URL: postgresql://healthos_app:healthos_app_secure_pass@localhost:5432/healthos_enterprise_test?schema=public
+          SUPERUSER_DATABASE_URL: postgresql://postgres:postgrespassword@localhost:5432/healthos_enterprise_test?schema=public
+          REDIS_URL: redis://localhost:6379
+          JWT_SECRET: super_secure_ci_test_jwt_secret_value_32_chars
+          JWT_REFRESH_SECRET: super_secure_ci_test_jwt_refresh_secret_32_chars
+          ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+      - name: 6. Run E2E Tests
+        run: pnpm test:e2e:ci
+        env:
+          SKIP_DATABASE: 'true'
+          JWT_SECRET: super_secure_ci_test_jwt_secret_value_32_chars
+          JWT_REFRESH_SECRET: super_secure_ci_test_jwt_refresh_secret_32_chars
+          ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+  frontend-ci:
+    name: 3. Frontend CI (Test, Typecheck, Build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.1.7
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v3.0.0
+        with:
+          version: 9.15.4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4.0.3
+        with:
+          node-version: 20
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install root and frontend dependencies
+        run: pnpm install --prefer-offline
+
+      - name: Typecheck Frontend
+        working-directory: src/frontend
+        run: pnpm typecheck
+
+      - name: Test Frontend
+        working-directory: src/frontend
+        run: pnpm test
+
+      - name: Build Frontend
+        working-directory: src/frontend
+        run: pnpm build
+
+  build-and-push:
+    name: 4. Build & Push Docker Image
+    needs: [security-audit, backend-unit, backend-integration, frontend-ci]
+    if: github.ref == 'refs/heads/main' || github.event_name == 'release'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.build-image.outputs.image }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.1.7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2.0.1
+
+      - name: Build, tag, and push image
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG -f enterprise-backend/Dockerfile enterprise-backend
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+  deploy-staging:
+    name: Deploy to Staging (EKS)
+    needs: [build-and-push]
+    if: github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.1.7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name healthos-staging-cluster --region $AWS_REGION
+
+      - name: Deploy to EKS
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          kubectl apply -f enterprise-backend/k8s/namespace.yaml
+          kubectl apply -f enterprise-backend/k8s/configmap.yaml
+          kubectl apply -f enterprise-backend/k8s/secrets.yaml
+          kubectl apply -f enterprise-backend/k8s/service-account.yaml
+          kubectl apply -f enterprise-backend/k8s/service.yaml
+          kubectl apply -f enterprise-backend/k8s/ingress.yaml
+          kubectl apply -f enterprise-backend/k8s/network-policy.yaml
+          kubectl apply -f enterprise-backend/k8s/pdb.yaml
+          kubectl apply -f enterprise-backend/k8s/hpa.yaml
+          kubectl set image deployment/healthos-api healthos-api=${{ needs.build-and-push.outputs.image }} -n $K8S_NAMESPACE
+          kubectl rollout status deployment/healthos-api -n $K8S_NAMESPACE --timeout=5m
+
+      - name: Smoke test
+        run: |
+          curl -f https://staging-api.healthos.in/livez
+          curl -f https://staging-api.healthos.in/readyz
+          curl -f https://staging-api.healthos.in/api-info
+
+  deploy-production:
+    name: Deploy to Production (EKS Blue/Green)
+    needs: [deploy-staging, build-and-push]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.1.7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name healthos-prod-cluster --region $AWS_REGION
+
+      - name: Deploy to EKS
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          kubectl apply -f enterprise-backend/k8s/namespace.yaml
+          kubectl apply -f enterprise-backend/k8s/configmap.yaml
+          kubectl apply -f enterprise-backend/k8s/secrets.yaml
+          kubectl apply -f enterprise-backend/k8s/service-account.yaml
+          kubectl apply -f enterprise-backend/k8s/service.yaml
+          kubectl apply -f enterprise-backend/k8s/ingress.yaml
+          kubectl apply -f enterprise-backend/k8s/network-policy.yaml
+          kubectl apply -f enterprise-backend/k8s/pdb.yaml
+          kubectl apply -f enterprise-backend/k8s/hpa.yaml
+
+      - name: Canary deployment (10%)
+        run: |
+          kubectl set image deployment/healthos-api-canary healthos-api=${{ needs.build-and-push.outputs.image }} -n $K8S_NAMESPACE
+          sleep 120
+          curl -f https://canary-api.healthos.in/livez
+          curl -f https://canary-api.healthos.in/readyz
+
+      - name: Full rollout
+        run: |
+          kubectl set image deployment/healthos-api healthos-api=${{ needs.build-and-push.outputs.image }} -n $K8S_NAMESPACE
+          kubectl rollout status deployment/healthos-api -n $K8S_NAMESPACE --timeout=10m
+
+      - name: Post-deployment verification
+        run: |
+          curl -f https://api.healthos.in/livez
+          curl -f https://api.healthos.in/readyz
+          curl -f https://api.healthos.in/api-info

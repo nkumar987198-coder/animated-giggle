@@ -1,0 +1,86 @@
+version: 2
+updates:
+  # npm/pnpm dependencies
+  - package-ecosystem: 'npm'
+    directory: '/'
+    schedule:
+      interval: 'weekly'
+      day: 'monday'
+      time: '09:00'
+      timezone: 'Asia/Kolkata'
+    versioning-strategy: increase
+    open-pull-requests-limit: 10
+    labels:
+      - 'dependencies'
+      - 'security'
+    reviewers:
+      - 'healthos/backend-team'
+    assignees:
+      - 'healthos/tech-lead'
+    commit-message:
+      prefix: 'fix'
+      prefix-development: 'chore'
+      include: 'scope'
+    groups:
+      nestjs:
+        patterns:
+          - '@nestjs/*'
+        update-types:
+          - 'minor'
+          - 'patch'
+      prisma:
+        patterns:
+          - '@prisma/*'
+          - 'prisma'
+        update-types:
+          - 'minor'
+          - 'patch'
+      typescript-eslint:
+        patterns:
+          - '@typescript-eslint/*'
+          - 'eslint'
+          - 'typescript'
+        update-types:
+          - 'minor'
+          - 'patch'
+      jest:
+        patterns:
+          - 'jest'
+          - '@types/jest'
+          - 'ts-jest'
+        update-types:
+          - 'minor'
+          - 'patch'
+
+  # GitHub Actions
+  - package-ecosystem: 'github-actions'
+    directory: '/'
+    schedule:
+      interval: 'weekly'
+      day: 'monday'
+      time: '09:00'
+      timezone: 'Asia/Kolkata'
+    open-pull-requests-limit: 5
+    labels:
+      - 'dependencies'
+      - 'ci-cd'
+    reviewers:
+      - 'healthos/backend-team'
+    commit-message:
+      prefix: 'chore'
+      include: 'scope'
+
+  # Docker
+  - package-ecosystem: 'docker'
+    directory: '/'
+    schedule:
+      interval: 'weekly'
+      day: 'monday'
+      time: '09:00'
+      timezone: 'Asia/Kolkata'
+    open-pull-requests-limit: 3
+    labels:
+      - 'dependencies'
+      - 'docker'
+    reviewers:
+      - 'healthos/backend-team'

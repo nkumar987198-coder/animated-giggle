@@ -1,0 +1,55 @@
+# HealthOS Enterprise CODEOWNERS
+# Each line is a file pattern followed by one or more owners.
+# Order matters: the last matching pattern takes precedence.
+
+# Global owners
+* @healthos/backend-team
+
+# Core application
+/src/main.ts @healthos/tech-lead @healthos/backend-team
+/src/app.module.ts @healthos/tech-lead @healthos/backend-team
+
+# Authentication & Authorization
+/src/auth/ @healthos/security-team @healthos/backend-team
+
+# Security & Encryption
+/src/encryption/ @healthos/security-team
+/src/common/security.validator.ts @healthos/security-team
+
+# Prisma & Database
+/prisma/ @healthos/database-team
+/prisma/schema.prisma @healthos/database-team
+
+# API & DTOs
+/src/**/dto/ @healthos/backend-team
+/src/**/*.controller.ts @healthos/backend-team
+
+# Business Modules
+/src/patient/ @healthos/backend-team
+/src/appointment/ @healthos/backend-team
+/src/billing/ @healthos/finance-team
+/src/claims/ @healthos/finance-team
+/src/emr/ @healthos/medrec-team
+/src/prescription/ @healthos/medrec-team
+/src/lab/ @healthos/lab-team
+/src/radiology/ @healthos/radiology-team
+
+# AI / Machine Learning
+/src/ai/ @healthos/ai-team
+/src/symptom-checker/ @healthos/ai-team
+
+# Infrastructure & DevOps
+/.github/ @healthos/devops-team
+/Dockerfile @healthos/devops-team
+/docker-compose.yml @healthos/devops-team
+/k8s/ @healthos/devops-team
+
+# Configuration
+/package.json @healthos/tech-lead @healthos/devops-team
+/tsconfig.json @healthos/tech-lead
+/.env.example @healthos/security-team @healthos/devops-team
+
+# Documentation
+/*.md @healthos/tech-lead
+/ARCHITECTURE_REVIEW.md @healthos/tech-lead
+/HEALTHOS_*.md @healthos/tech-lead
